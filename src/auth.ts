@@ -202,15 +202,18 @@ export async function loginPerch(callbacks: OAuthLoginCallbacks): Promise<OAuthC
   if (providers.length === 1) {
     provider = providers[0];
   } else {
-    const selected = await callbacks
-      .onSelect({
-        message: 'Choose how to sign in to Perch',
-        options: providers.map((id) => ({
-          id,
-          label: id === 'google' ? 'Google' : id === 'github' ? 'GitHub' : id,
-        })),
-      })
-      .catch(() => undefined);
+    const selected =
+      typeof callbacks.onSelect === 'function'
+        ? await callbacks
+            .onSelect({
+              message: 'Choose how to sign in to Perch',
+              options: providers.map((id) => ({
+                id,
+                label: id === 'google' ? 'Google' : id === 'github' ? 'GitHub' : id,
+              })),
+            })
+            .catch(() => undefined)
+        : undefined;
     provider = providers.includes(selected ?? '') ? selected : providers[0];
   }
   if (!provider) throw new Error('Perch has no sign-in providers available.');

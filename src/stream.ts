@@ -418,11 +418,13 @@ export function streamPerch(
         if (!line.startsWith('data:')) return;
         const text = line.slice(5).trim();
         if (!text) return;
+        let event: PerchEvent;
         try {
-          await handleEvent(JSON.parse(text) as PerchEvent);
+          event = JSON.parse(text) as PerchEvent;
         } catch {
-          // Ignore malformed frames and keep reading.
+          return;
         }
+        await handleEvent(event);
       };
 
       try {

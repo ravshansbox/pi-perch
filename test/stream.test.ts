@@ -389,3 +389,33 @@ test('assistant reports an aborted Perch request', async () => {
     globalThis.fetch = originalFetch;
   }
 });
+
+test('assistant reports provider stream hook failures', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    sse([
+      { type: 'answer_delta', text: 'ok' },
+      { type: 'done', ok: true, text: 'ok', toolCalls: [], finishReason: 'stop' },
+    ]);
+
+  try {
+    const context = normalizeContext({
+      systemPrompt: 'You are pi.',
+      messages: [{ role: 'user', content: 'Hi', timestamp: 1 }],
+    });
+    const events = await collect(
+      streamPerch(model, context, {
+        apiKey: 'access-token',
+        onProviderStreamEvent: () => {
+          throw new Error('hook failed');
+        },
+      }),
+    );
+    const last = events.at(-1);
+    assert.equal(last?.type, 'error');
+    if (last?.type !== 'error') throw new Error('Expected error event');
+    assert.match(last.error.errorMessage ?? '', /hook failed/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
