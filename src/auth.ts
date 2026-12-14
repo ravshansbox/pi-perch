@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { OAuthCredentials, OAuthLoginCallbacks } from '@earendil-works/pi-ai';
 
-import { appUrl, CALLBACK_TIMEOUT_MS } from './config.ts';
+import { appUrl, CALLBACK_TIMEOUT_MS, PERCH_USER_AGENT } from './config.ts';
 
 export interface PerchAuthConfig {
   appUrl: string;
@@ -19,6 +19,7 @@ interface SupabaseSession {
   expires_in?: number;
   error?: string;
   error_description?: string;
+  message?: string;
   msg?: string;
 }
 
@@ -37,7 +38,7 @@ export async function fetchPerchAuthConfig(
   signal?: AbortSignal,
 ): Promise<PerchAuthConfig> {
   const response = await fetchImpl(`${appUrl()}/api/perch-terminal/cli-auth/config`, {
-    headers: { Accept: 'application/json' },
+    headers: { Accept: 'application/json', 'User-Agent': PERCH_USER_AGENT },
     signal: signal ?? null,
   });
   if (!response.ok) {
@@ -184,6 +185,7 @@ async function exchangePkceCode(
       'Content-Type': 'application/json',
       apikey: config.supabaseAnonKey,
       Authorization: `Bearer ${config.supabaseAnonKey}`,
+      'User-Agent': PERCH_USER_AGENT,
     },
     body: JSON.stringify({ auth_code: code, code_verifier: codeVerifier }),
     signal: signal ?? null,
@@ -252,6 +254,7 @@ export async function refreshPerchToken(
       'Content-Type': 'application/json',
       apikey: config.supabaseAnonKey,
       Authorization: `Bearer ${config.supabaseAnonKey}`,
+      'User-Agent': PERCH_USER_AGENT,
     },
     body: JSON.stringify({ refresh_token: credentials.refresh }),
     signal: signal ?? null,
