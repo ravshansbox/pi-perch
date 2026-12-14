@@ -2,12 +2,14 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 
 import { loginPerch, refreshPerchToken } from './src/auth.ts';
 import { appUrl } from './src/config.ts';
+import { streamPerch } from './src/stream.ts';
 
 export default function (pi: ExtensionAPI) {
   pi.registerProvider('perch', {
     name: 'Perch AI',
     baseUrl: appUrl(),
     api: 'perch-api',
+    streamSimple: streamPerch,
     models: [
       {
         id: 'perch-standard',
