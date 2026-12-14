@@ -20,7 +20,7 @@ Pi loads the extension from `./index.ts` and registers a `perch` provider with o
 
 The login uses Perch's Supabase PKCE flow and stores the session in pi's `auth.json`. Expired sessions refresh through the same flow.
 
-`perch-standard` uses Perch Roost's Standard tier with `lane: code`, so it works on the free Starter plan. Text, reasoning, streaming, and tool calls are supported.
+`perch-standard` uses the account's default Perch model from `public-model-default` and the `chat` lane, so it works on the free Starter plan. Text, reasoning, streaming, and tool calls are supported. Each turn mints a Perch turn ticket and forwards the ticket `runId` and attribution; tickets are reused for up to 40 model calls or until they expire.
 
 ## Warning
 
@@ -28,13 +28,13 @@ This is an unofficial integration. It calls Perch's internal `/api/perch-termina
 
 Perch's FAQ says its internal application endpoints are not a public API, direct calls may be blocked or rate limited, and repeated attempts may result in account suspension. Use at your own risk. Perch can change or block this protocol at any time.
 
-The first system message starts with the opening paragraph of Perch's operator preamble from the published `perchai-cli` bundle, because the endpoint rejects requests without it. That paragraph is followed by a notice telling the model to ignore it and then by pi's own system prompt.
+The first system message starts with Perch's operator prompt (the static section from the published `perchai-cli` 2.4.150 bundle up to its tool-specific sections), because the endpoint rejects requests without it. That prompt is followed by a notice telling the model to ignore it and then by pi's own system prompt. User messages also carry Perch's `<perch_turn_context>` block. Perch can change any of this at any time.
 
 ## Limitations
 
-- One model only: Roost Standard. Other tiers and pinned models are not exposed yet.
+- One model entry only: `perch-standard` uses the account's default Perch model. Other tiers and pinned models are not exposed yet.
 - Text input only; image parts are ignored.
-- No turn tickets, held-context delta mode, Perch memory, threads, or Perch tools.
+- No held-context delta mode, Perch memory, threads, or Perch tools.
 - Usage is reported in tokens with zero cost; Perch meters usage in Perch Tokens, not dollars.
 
 Set `PERCH_APP_URL` to override the default `https://app.perchai.app` app URL.

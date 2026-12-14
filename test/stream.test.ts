@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { beforeEach, test } from 'node:test';
 
 import {
   normalizeContext,
@@ -8,8 +8,8 @@ import {
   type Tool,
 } from '@earendil-works/pi-ai';
 
-import { SYSTEM_PREFIX } from '../src/config.ts';
-import { streamPerch } from '../src/stream.ts';
+import { SYSTEM_PREFIX, SYSTEM_PREFIX_NOTICE } from '../src/config.ts';
+import { resetPerchTurnCache, streamPerch } from '../src/stream.ts';
 
 const model = {
   id: 'perch-standard',
@@ -34,6 +34,37 @@ const readTool: Tool = {
   },
 };
 
+function makeTicket(overrides: Record<string, unknown> = {}) {
+  const claims = { tid: 'tid-1', uid: 'user-1', wid: 'ws-1', run: 'tkt-1' };
+  const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
+  return {
+    ok: true,
+    ticket: `header.${payload}.signature`,
+    ticketId: 'tid-1',
+    runId: 'tkt-1',
+    surface: 'cli',
+    profile: 'standard',
+    enforced: false,
+    expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+    ...overrides,
+  };
+}
+
+function perchFetch(
+  handler: (url: string, init?: RequestInit) => Promise<Response> | Response,
+  ticket = makeTicket(),
+): typeof fetch {
+  return (async (input: string | URL | Request, init?: RequestInit) => {
+    const url =
+      typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.endsWith('/api/perch-terminal/turn-ticket')) return Response.json(ticket);
+    if (url.endsWith('/api/perch-terminal/public-model-default')) {
+      return Response.json({ ok: true, selection: { chatModelId: 'wandb-kimi-k2-6' } });
+    }
+    return handler(url, init);
+  }) as unknown as typeof fetch;
+}
+
 function sse(events: unknown[]): Response {
   const body = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('');
   return new Response(body, {
@@ -50,15 +81,37 @@ async function collect(
   return events;
 }
 
+function contextWithUsers() {
+  return normalizeContext({
+    systemPrompt: 'You are pi.',
+    messages: [{ role: 'user', content: 'Hi', timestamp: 1 }],
+  });
+}
+
+beforeEach(() => {
+  resetPerchTurnCache();
+});
+
 test('assistant streams reasoning, text and usage from Perch', async () => {
   const originalFetch = globalThis.fetch;
   let capturedUrl = '';
   let capturedInit: RequestInit | undefined;
+  let ticketUrl = '';
+  let ticketInit: RequestInit | undefined;
   let seenPayload: unknown;
   let seenStatus = 0;
 
-  globalThis.fetch = async (input, init) => {
-    capturedUrl = String(input);
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (url.endsWith('/api/perch-terminal/turn-ticket')) {
+      ticketUrl = url;
+      ticketInit = init;
+      return Response.json(makeTicket());
+    }
+    if (url.endsWith('/api/perch-terminal/public-model-default')) {
+      return Response.json({ ok: true, selection: { chatModelId: 'wandb-kimi-k2-6' } });
+    }
+    capturedUrl = url;
     capturedInit = init;
     return sse([
       { type: 'reasoning_delta', text: 'Think' },
@@ -81,7 +134,7 @@ test('assistant streams reasoning, text and usage from Perch', async () => {
         },
       },
     ]);
-  };
+  }) as unknown as typeof fetch;
 
   try {
     const context = normalizeContext({
@@ -105,6 +158,18 @@ test('assistant streams reasoning, text and usage from Perch', async () => {
       }),
     );
 
+    assert.equal(ticketUrl, 'https://app.perchai.app/api/perch-terminal/turn-ticket');
+    assert.equal(ticketInit?.method, 'POST');
+    const ticketHeaders = new Headers(ticketInit?.headers);
+    assert.equal(ticketHeaders.get('authorization'), 'Bearer access-token');
+    assert.equal(ticketHeaders.get('user-agent'), 'perchai-cli/2.4.150');
+    assert.equal(ticketHeaders.get('x-perch-locale'), 'en');
+    assert.deepEqual(JSON.parse(String(ticketInit?.body)), {
+      surface: 'cli',
+      profile: 'standard',
+      ticketClient: 2,
+    });
+
     assert.equal(capturedUrl, 'https://app.perchai.app/api/perch-terminal/model-call');
     assert.equal(capturedInit?.method, 'POST');
     const headers = new Headers(capturedInit?.headers);
@@ -112,13 +177,25 @@ test('assistant streams reasoning, text and usage from Perch', async () => {
     assert.equal(headers.get('accept'), 'text/event-stream');
     assert.equal(headers.get('user-agent'), 'perchai-cli/2.4.150');
     assert.equal(headers.get('x-perch-locale'), 'en');
+    assert.equal(headers.get('x-perch-call-delta'), '1');
+    assert.ok(headers.get('x-perch-turn-ticket')?.startsWith('header.'));
 
     const body = JSON.parse(String(capturedInit?.body)) as Record<string, any>;
-    assert.equal(body['lane'], 'code');
-    assert.equal(body['roostModelChoice'], 'standard');
+    assert.equal(body['lane'], 'chat');
+    assert.equal(body['preferredModelId'], 'wandb-kimi-k2-6');
+    assert.equal(body['roostModelChoice'], undefined);
     assert.equal(body['clientSurface'], 'cli');
     assert.equal(body['strictManual'], false);
-    assert.equal(typeof body['runId'], 'string');
+    assert.equal(body['resendAfterOutput'], true);
+    assert.equal(body['runId'], 'tkt-1');
+    assert.deepEqual(body['attribution'], {
+      userId: 'user-1',
+      workspaceId: 'ws-1',
+      runId: 'tkt-1',
+      lane: 'chat',
+      source: 'cli',
+      billingMultiplier: null,
+    });
     assert.equal(body['request']['maxTokens'], 1024);
     assert.equal(body['request']['temperature'], 0.2);
     assert.equal(body['request']['toolChoice'], 'auto');
@@ -126,8 +203,12 @@ test('assistant streams reasoning, text and usage from Perch', async () => {
     const messages = body['request']['messages'];
     assert.equal(messages[0].role, 'system');
     assert.ok(String(messages[0].content).startsWith(SYSTEM_PREFIX));
+    assert.ok(String(messages[0].content).includes(SYSTEM_PREFIX_NOTICE));
     assert.match(String(messages[0].content), /You are pi\./);
-    assert.deepEqual(messages[1], { role: 'user', content: 'Say hello' });
+    assert.equal(messages[1].role, 'user');
+    assert.equal(messages[1].content.length, 2);
+    assert.match(String(messages[1].content[0].text), /^<perch_turn_context>/);
+    assert.deepEqual(messages[1].content[1], { type: 'text', text: 'Say hello' });
     assert.deepEqual(body['request']['tools'][0], {
       type: 'function',
       function: { name: 'read', description: 'Read a file', parameters: readTool.parameters },
@@ -171,11 +252,45 @@ test('assistant streams reasoning, text and usage from Perch', async () => {
   }
 });
 
+test('assistant reuses a turn ticket across consecutive calls', async () => {
+  const originalFetch = globalThis.fetch;
+  let ticketCalls = 0;
+  let defaultModelCalls = 0;
+  let modelCalls = 0;
+
+  globalThis.fetch = (async (input) => {
+    const url = String(input);
+    if (url.endsWith('/api/perch-terminal/turn-ticket')) {
+      ticketCalls += 1;
+      return Response.json(makeTicket());
+    }
+    if (url.endsWith('/api/perch-terminal/public-model-default')) {
+      defaultModelCalls += 1;
+      return Response.json({ ok: true, selection: { chatModelId: 'wandb-kimi-k2-6' } });
+    }
+    modelCalls += 1;
+    return sse([
+      { type: 'answer_delta', text: 'ok' },
+      { type: 'done', ok: true, text: 'ok', toolCalls: [], finishReason: 'stop' },
+    ]);
+  }) as unknown as typeof fetch;
+
+  try {
+    await collect(streamPerch(model, contextWithUsers(), { apiKey: 'access-token' }));
+    await collect(streamPerch(model, contextWithUsers(), { apiKey: 'access-token' }));
+    assert.equal(ticketCalls, 1);
+    assert.equal(defaultModelCalls, 1);
+    assert.equal(modelCalls, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('assistant streams tool calls and history from Perch', async () => {
   const originalFetch = globalThis.fetch;
   let requestBody: Record<string, any> = {};
 
-  globalThis.fetch = async (_input, init) => {
+  globalThis.fetch = perchFetch(async (_input, init) => {
     requestBody = JSON.parse(String(init?.body)) as Record<string, any>;
     return sse([
       {
@@ -204,7 +319,7 @@ test('assistant streams tool calls and history from Perch', async () => {
         usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
       },
     ]);
-  };
+  });
 
   try {
     const context = normalizeContext({
@@ -286,21 +401,17 @@ test('assistant uses payload replaced by onPayload hook', async () => {
   let requestBody: Record<string, any> = {};
   const observedEvents: unknown[] = [];
 
-  globalThis.fetch = async (_input, init) => {
+  globalThis.fetch = perchFetch(async (_input, init) => {
     requestBody = JSON.parse(String(init?.body)) as Record<string, any>;
     return sse([
       { type: 'answer_delta', text: 'ok' },
       { type: 'done', ok: true, text: 'ok', toolCalls: [], finishReason: 'stop' },
     ]);
-  };
+  });
 
   try {
-    const context = normalizeContext({
-      systemPrompt: 'You are pi.',
-      messages: [{ role: 'user', content: 'Hi', timestamp: 1 }],
-    });
     await collect(
-      streamPerch(model, context, {
+      streamPerch(model, contextWithUsers(), {
         apiKey: 'access-token',
         onPayload: (payload) => ({ ...(payload as object), lane: 'chat' }),
         onProviderStreamEvent: (event) => {
@@ -319,21 +430,21 @@ test('assistant uses payload replaced by onPayload hook', async () => {
 
 test('assistant reports Perch HTTP failures as error events', async () => {
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () =>
-    new Response(
-      JSON.stringify({
-        error: 'Your plan does not include this model.',
-        errorCode: 'starter_model_blocked',
-      }),
-      { status: 403, headers: { 'Content-Type': 'application/json' } },
-    );
+  globalThis.fetch = perchFetch(
+    async () =>
+      new Response(
+        JSON.stringify({
+          error: 'Your plan does not include this model.',
+          errorCode: 'starter_model_blocked',
+        }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } },
+      ),
+  );
 
   try {
-    const context = normalizeContext({
-      systemPrompt: 'You are pi.',
-      messages: [{ role: 'user', content: 'Hi', timestamp: 1 }],
-    });
-    const events = await collect(streamPerch(model, context, { apiKey: 'access-token' }));
+    const events = await collect(
+      streamPerch(model, contextWithUsers(), { apiKey: 'access-token' }),
+    );
     const last = events.at(-1);
     assert.equal(last?.type, 'error');
     if (last?.type !== 'error') throw new Error('Expected error event');
@@ -347,15 +458,14 @@ test('assistant reports Perch HTTP failures as error events', async () => {
 
 test('assistant reports a failed Perch done frame', async () => {
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () =>
-    sse([{ type: 'done', ok: false, error: 'Upstream model unavailable', errorCode: 'api_error' }]);
+  globalThis.fetch = perchFetch(async () =>
+    sse([{ type: 'done', ok: false, error: 'Upstream model unavailable', errorCode: 'api_error' }]),
+  );
 
   try {
-    const context = normalizeContext({
-      systemPrompt: 'You are pi.',
-      messages: [{ role: 'user', content: 'Hi', timestamp: 1 }],
-    });
-    const events = await collect(streamPerch(model, context, { apiKey: 'access-token' }));
+    const events = await collect(
+      streamPerch(model, contextWithUsers(), { apiKey: 'access-token' }),
+    );
     const last = events.at(-1);
     assert.equal(last?.type, 'error');
     if (last?.type !== 'error') throw new Error('Expected error event');
@@ -367,19 +477,18 @@ test('assistant reports a failed Perch done frame', async () => {
 
 test('assistant reports an aborted Perch request', async () => {
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => {
+  globalThis.fetch = (async () => {
     throw new DOMException('Aborted', 'AbortError');
-  };
+  }) as unknown as typeof fetch;
 
   try {
-    const context = normalizeContext({
-      systemPrompt: 'You are pi.',
-      messages: [{ role: 'user', content: 'Hi', timestamp: 1 }],
-    });
     const controller = new AbortController();
     controller.abort();
     const events = await collect(
-      streamPerch(model, context, { apiKey: 'access-token', signal: controller.signal }),
+      streamPerch(model, contextWithUsers(), {
+        apiKey: 'access-token',
+        signal: controller.signal,
+      }),
     );
     const last = events.at(-1);
     assert.equal(last?.type, 'error');
@@ -392,19 +501,16 @@ test('assistant reports an aborted Perch request', async () => {
 
 test('assistant reports provider stream hook failures', async () => {
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () =>
+  globalThis.fetch = perchFetch(async () =>
     sse([
       { type: 'answer_delta', text: 'ok' },
       { type: 'done', ok: true, text: 'ok', toolCalls: [], finishReason: 'stop' },
-    ]);
+    ]),
+  );
 
   try {
-    const context = normalizeContext({
-      systemPrompt: 'You are pi.',
-      messages: [{ role: 'user', content: 'Hi', timestamp: 1 }],
-    });
     const events = await collect(
-      streamPerch(model, context, {
+      streamPerch(model, contextWithUsers(), {
         apiKey: 'access-token',
         onProviderStreamEvent: () => {
           throw new Error('hook failed');
