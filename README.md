@@ -42,8 +42,8 @@ Set `PERCH_APP_URL` to override the default `https://app.perchai.app` app URL.
 ## Development
 
 ```bash
-npm install
-npm run check
+pnpm install
+pnpm run check
 ```
 
 ## Releases
